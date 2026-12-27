@@ -158,7 +158,7 @@ function PinButton({ pin, size, tokens }: {
     <ToolbarItem label={pin.pinned ? "Unpin panel" : "Pin panel"} checked={pin.pinned}
       onPress={pin.toggle} tokens={tokens} iconSize={size}>
       <View style={rotation}>
-        <Icon name="Pin" size={size} color={pin.pinned ? tokens.accent : tokens.foregroundMuted} />
+        <Icon name="Pin" size={size} color={tokens.foregroundMuted} />
       </View>
     </ToolbarItem>
   );

@@ -573,7 +573,7 @@ describe("DetailsHostSlot", () => {
       const control = button(pinned ? "Unpin panel" : "Pin panel");
       expect(control.props.accessibilityState.checked).toBe(pinned);
       const icon = control.findByProps({ name: "Pin" });
-      expect(icon.props.color).toBe(pinned ? tokens.accent : tokens.foregroundMuted);
+      expect(icon.props.color).toBe(tokens.foregroundMuted);
       expect(icon.parent!.props.style.transform).toEqual([{ rotate: pinned ? "0deg" : "45deg" }]);
     };
     expectPin(false);
