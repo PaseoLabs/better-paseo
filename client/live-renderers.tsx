@@ -53,7 +53,7 @@ import { hairline } from "./ui/tokens/platform";
 import { useZoomedTokens } from "./ui/text-zoom";
 import { TimelineTailHub } from "./components/hub-live";
 import { AssistantFooter } from "./components/turn-footer";
-import { HOST_FOOTER_SPACE } from "./components/host-footer-gap";
+import { HOST_FOOTER_SPACE, useIsImmediatelyBeforeHostFooter } from "./components/host-footer-gap";
 import { SystemCard } from "./components/system-card";
 import { parseSystemEnvelope } from "./system-envelope";
 import { textItemTailKey, useIsTimelineTail, useNoteTimelineItem, useTextItemTailKey, useTimelineTailAt } from "./timeline-tail";
@@ -292,6 +292,9 @@ function LiveToolCallRendererBody(props: PluginTimelineItemProps<LiveToolCallPay
     pathContext.cwd ?? null,
   );
 
+  const wantsCompensation = !boundaryBelow && compensatesRow(preferences.compactRowSpacing, anythingBelow, rowBelow, hostStacks);
+  const immediatelyBeforeFooter = useIsImmediatelyBeforeHostFooter(rootRef, !duplicateTodo && group !== null && wantsCompensation, group?.length);
+
   // A hidden tool still leaves the host's item gap. Join the canonical todo
   // update instead, so its highest slot draws and reclaims every empty copy.
   if (duplicateTodo) return <BlockPlacement agentId={agentId} timestamp={new Date(duplicateTodo.at)} kind="todo">
@@ -307,7 +310,7 @@ function LiveToolCallRendererBody(props: PluginTimelineItemProps<LiveToolCallPay
       {...surfaceProps(itemRootFont(preferences.uiFont), pluginRoot)}
       {...probe.viewProps}
       style={group === null ? undefined : rowGapStyle(
-        !boundaryBelow && compensatesRow(preferences.compactRowSpacing, anythingBelow, rowBelow, hostStacks),
+        wantsCompensation && !immediatelyBeforeFooter,
         (hostStacks ? 0 : copiesBelow) + membersBelow, membersBelow > 0 ? rowHeight : copiesBelowHeight,
       )}
     >

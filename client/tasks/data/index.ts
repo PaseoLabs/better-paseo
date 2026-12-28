@@ -1606,7 +1606,8 @@ function createStore(api: PaseoApi): TaskStore {
   /** The running turns' starts, by agent, so the update that ends one can time it. */
   const workingSince = new Map<string, number | null>();
   /** Agents whose closing is being checked for a delete (`checkGone`). */
-  const goneChecks = new Map<string, { timer?: ReturnType<typeof setTimeout> }>();
+  type GoneCheck = { timer?: ReturnType<typeof setTimeout>; again?: boolean };
+  const goneChecks = new Map<string, GoneCheck>();
   /** The newest `updatedAt` applied for each agent, kept after its record goes, so a late update is known stale. */
   const latestUpdates = new Map<string, number>();
   // A list remove can precede the initializing snapshot of an already idle session.
@@ -2417,6 +2418,22 @@ function createStore(api: PaseoApi): TaskStore {
     return shown !== undefined && Boolean(belongsToActiveList(WAITING_KEY, shown));
   }
 
+  // By-id reads can restore local membership without restoring the daemon's.
+  // Only a live upsert for this exact entry proves its subscription holds it.
+  const liveSources = new WeakMap<AgentEntry, string>();
+  function heldByLiveList(id: string): boolean {
+    const entry = entries.get(id);
+    const key = entry && liveSources.get(entry);
+    return key !== undefined && subscriptions.has(key) && Boolean(sourceMembers.get(key)?.has(id));
+  }
+
+  function hasDonePageMember(id: string): boolean {
+    for (const [key, members] of sourceMembers) {
+      if (key.startsWith("done-page-") && members.has(id)) return true;
+    }
+    return false;
+  }
+
   function reconcileMember(key: string, agent: PaseoAgent) {
     const members = sourceMembers.get(key);
     if (!members) return;
@@ -2550,6 +2567,10 @@ function createStore(api: PaseoApi): TaskStore {
         });
         return;
       }
+      if (agent.status !== "closed" && !isArchived(agent)) {
+        clearGoneCheck(agent.id);
+        clearPageError(`gone:${agent.id}`);
+      }
       if (sourceKey === DONE_SUBSCRIPTION) {
         if (isDone(agent) && (!isArchived(agent) || keepsArchived(agent))) {
           sourceMembers.get(DONE_SUBSCRIPTION)?.add(agent.id);
@@ -2564,6 +2585,8 @@ function createStore(api: PaseoApi): TaskStore {
         }
       }
       updateRecord(agent, payload.project ?? null);
+      const entry = entries.get(agent.id);
+      if (entry?.agent === agent) liveSources.set(entry, sourceKey);
       // Held by no other list, it goes; a done list that serves (landed or
       // still to answer) carries the same update and takes the task (it goes
       // there, not off the board and back). One that fails or is lost lets
@@ -2582,7 +2605,9 @@ function createStore(api: PaseoApi): TaskStore {
         if (shown && doneConsumers > 0 && !servingList(DONE_SUBSCRIPTION) && shown.status !== "running" && shown.status !== "initializing"
           && !sourceMembers.get(STATUS_KEY)?.has(payload.agentId) && !sourceMembers.get(ATTENTION_KEY)?.has(payload.agentId)) {
           confirmAgent(payload.agentId);
+          return;
         }
+        checkRemovedCard(payload.agentId, sourceKey, false);
         return;
       }
       // The daemon sends a remove to every list that told of the agent and no
@@ -2630,8 +2655,17 @@ function createStore(api: PaseoApi): TaskStore {
           requireConfirm(id);
         }
       }
-      if (entries.has(payload.agentId)) checkGone(payload.agentId);
+      checkRemovedCard(payload.agentId, sourceKey, Boolean(wasMember));
     }
+  }
+
+  function checkRemovedCard(id: string, sourceKey: string, wasMember: boolean) {
+    if (!entries.has(id) || heldByLiveList(id)) return;
+    // A paged-in card still gets its own done-list remove. Without that
+    // subscription, another list's remove may be the only archive signal.
+    if (!wasMember && sourceKey !== DONE_SUBSCRIPTION && subscriptions.has(DONE_SUBSCRIPTION)
+      && !staleChecked.has(id) && hasDonePageMember(id)) return;
+    checkGone(id);
   }
 
   // An agent can leave one subscription before another sends its new state.
@@ -2686,17 +2720,25 @@ function createStore(api: PaseoApi): TaskStore {
    * archived.
    */
   function checkGone(id: string, attempt = 0, failures = 0) {
-    if (goneChecks.has(id)) return;
-    const check: { timer?: ReturnType<typeof setTimeout> } = {};
+    const pending = goneChecks.get(id);
+    if (pending) {
+      // A timer will read the new state. An in-flight read already took its
+      // snapshot, so coalesce later notifications into one more lookup.
+      if (pending.timer === undefined) pending.again = true;
+      return;
+    }
+    const check: GoneCheck = {};
     goneChecks.set(id, check);
     check.timer = setTimeout(() => {
       if (goneChecks.get(id) !== check) return;
-      if (!entries.has(id)) {
+      const current = entries.get(id)?.agent;
+      if (!current || (current.status !== "closed" && !isArchived(current) && heldByLiveList(id))) {
         goneChecks.delete(id);
-        // Already taken off (a snapshot no longer had it): nothing is left to check.
+        // Already taken off or held live in a non-closed state: nothing is left to check.
         clearPageError(`gone:${id}`);
         return;
       }
+      check.timer = undefined;
       const asked = recordClock;
       void performanceLog.measure("agents.refresh.gone", () => api.agents.ref(id).refresh()).then((result) => {
         if (goneChecks.get(id) !== check) return;
@@ -2705,11 +2747,12 @@ function createStore(api: PaseoApi): TaskStore {
         // Restored, prompted or archived again meanwhile: the newer state
         // stands; still closed, it is checked again from that state.
         if (changedSince(id, asked)) {
-          if (entries.get(id)?.agent.status === "closed") checkGone(id, attempt);
+          if (check.again || entries.get(id)?.agent.status === "closed") checkGone(id, attempt);
           return;
         }
         if (result && !isArchived(result.agent)) {
           if (result.agent.status === "closed" && attempt + 1 < GONE_CHECK_DELAYS_MS.length) checkGone(id, attempt + 1);
+          else if (check.again) checkGone(id, attempt);
           return;
         }
         // Archived while the archived lane is on: the card moves there, held by the list that read it.
@@ -2729,7 +2772,7 @@ function createStore(api: PaseoApi): TaskStore {
         // Its record changed since (running again, archived): this read no
         // longer decides anything; still closed, check again from that state.
         if (changedSince(id, asked)) {
-          if (entries.get(id)?.agent.status === "closed") checkGone(id, attempt);
+          if (check.again || entries.get(id)?.agent.status === "closed") checkGone(id, attempt);
           return;
         }
         // The card stays as it was (an archive may be waiting on this read):
@@ -2743,6 +2786,9 @@ function createStore(api: PaseoApi): TaskStore {
             goneChecks.delete(id);
             checkGone(id, attempt, failures + 1);
           }, delay);
+        } else if (check.again) {
+          // Check the new notification without resetting the retry budget.
+          checkGone(id, attempt, failures);
         }
       });
     }, GONE_CHECK_DELAYS_MS[attempt]);
@@ -4896,13 +4942,22 @@ function createStore(api: PaseoApi): TaskStore {
     });
   }
 
+  function canSkipWindowRescan(): boolean {
+    return !archivedAsked
+      && currentHistoryScan !== null
+      && historyScanResult === "landed"
+      && refreshing === null
+      && (sourceMembers.get(historyScanKey)?.size ?? 0) === 0
+      && !pageErrors.has(historyScanKey);
+  }
+
   function setHistoryWindow(owner: object, window: DoneWindow | undefined) {
     const before = historyWindowSet().join(",");
     if (window === undefined) historyWindows.delete(owner);
     else historyWindows.set(owner, window);
     if (historyWindows.size > 0) retainedHistoryWindows = [...new Set(historyWindows.values())].sort();
     retainKnownHistory();
-    if (before !== historyWindowSet().join(",") && doneConsumers > 0) {
+    if (before !== historyWindowSet().join(",") && doneConsumers > 0 && !canSkipWindowRescan()) {
       const sequence = ++historyScanSequence;
       queueMicrotask(() => {
         if (sequence === historyScanSequence && historyConsumers > 0) startHistoryScan(undefined, true);

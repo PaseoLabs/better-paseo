@@ -3,6 +3,7 @@ import type { ToolCallView } from "./tools/classify";
 import { pairCodexQuestions } from "./tools/codex-questions";
 import { groupAdjacentTools, toolGroupKey } from "./tools/group";
 import { hostStacksRows, noteRowGap } from "./host-row-gap";
+import { isImmediatelyBeforeHostFooter } from "./components/host-footer-dom";
 
 /**
  * What kind of plugin item sits where in the timeline.
@@ -88,6 +89,8 @@ interface Entry {
   questionGroup?: readonly ToolCallView[];
   /** Where the item is drawn, in the window; null when unknown. */
   measure?: () => ViewBox | null;
+  /** The mounted host view when available (used for web DOM footer-order checks). */
+  view?: () => unknown;
   tool?: ToolCallView;
   /**
    * Found below another row of its call in the same column (`hostDuplicates`).
@@ -271,7 +274,10 @@ function pairedQuestion(list: Entry[]): ToolCallView | undefined {
  * same row drawn twice and carries the same call, so it is never behind; a
  * row behind another of its id is the one left over, and is not drawn.
  */
-function leftBehind(entries: Iterable<Entry>): { superseded: Set<Entry>; repeated: Set<string> } {
+function leftBehind(
+  entries: Iterable<Entry>,
+  measured?: Map<Entry, ViewBox | null>,
+): { superseded: Set<Entry>; repeated: Set<string> } {
   const byId = new Map<string, Entry[]>();
   for (const entry of entries) {
     entry.copiesBelow = undefined;
@@ -308,7 +314,7 @@ function leftBehind(entries: Iterable<Entry>): { superseded: Set<Entry>; repeate
     for (const entry of copies) superseded.add(entry);
     if (copies.length > 0) splitCalls.add(id);
   }
-  if (splitCalls.size > 0) countCopiesBelow(splitCalls, entries);
+  if (splitCalls.size > 0) countCopiesBelow(splitCalls, entries, measured);
   return { superseded, repeated };
 }
 
@@ -376,10 +382,11 @@ function columnCell(coordinate: number): number {
  * hidden copies right under it, before any other item of its column; a copy
  * with something between them is not beside it.
  */
-function countCopiesBelow(splitCalls: Set<string>, entries: Iterable<Entry>): void {
+function countCopiesBelow(splitCalls: Set<string>, entries: Iterable<Entry>, measured?: Map<Entry, ViewBox | null>): void {
   const placed: { entry: Entry; box: ViewBox }[] = [];
   for (const entry of entries) {
     const box = entry.measure?.() ?? null;
+    measured?.set(entry, box);
     if (box) placed.push({ entry, box });
   }
   placed.sort((a, b) => a.box.top - b.box.top || a.box.height - b.box.height);
@@ -501,6 +508,24 @@ function noteSettled(agentId: string, entry: Entry): void {
 function settledAfter(agentId: string, at: number, own: ReadonlySet<string>): boolean {
   for (const item of newestSettled.get(agentId) ?? []) {
     if (own.has(item.key)) continue;
+    return at < item.at;
+  }
+  return false;
+}
+
+/**
+ * Like `settledAfter`, but ignores items that are still mounted right now:
+ * mounted items have live geometry in `ordered`, whereas only unmounted items
+ * (scrolled out of a virtualized window) must rely on `newestSettled`.
+ */
+function unmountedSettledAfter(
+  agentId: string,
+  at: number,
+  own: ReadonlySet<string>,
+  mountedKeys: ReadonlySet<string>,
+): boolean {
+  for (const item of newestSettled.get(agentId) ?? []) {
+    if (own.has(item.key) || mountedKeys.has(item.key)) continue;
     return at < item.at;
   }
   return false;
@@ -792,7 +817,8 @@ function toolSlots(timeline: AgentTimeline): Map<Entry, ToolSlot> {
   // until all its layout effects have finished, then rebuild once.
   if (pendingTimelines.has(timeline)) return timeline.slots;
   if (!timeline.stale) return timeline.slots;
-  const { superseded, repeated } = leftBehind(timeline.entries);
+  const measuredBoxes = new Map<Entry, ViewBox | null>();
+  const { superseded, repeated } = leftBehind(timeline.entries, measuredBoxes);
   if (superseded.size > 0 || timeline.superseded.size > 0) {
     timeline.lookup = undefined;
     timeline.unplacedTie = undefined;
@@ -838,6 +864,60 @@ function toolSlots(timeline: AgentTimeline): Map<Entry, ToolSlot> {
     countTie(callTies, entry.callId === undefined ? undefined : key, index);
     countTie(settledTies, key, index);
   }
+  // Lazily collect per-entry boxes and column lowest entries at most once per
+  // rebuild when either:
+  // 1. mount order (`sequence`) is non-monotonic relative to timestamp order
+  //    (parallel updates, prepended history rows, multi-pane copies), OR
+  // 2. settled history rows span multiple timestamps (covers reverse-mounted
+  //    history where inverted timestamps and reverse mount order cancel out in
+  //    `sequence`, e.g. lower(at:200, seq:1) then upper(at:300, seq:2)).
+  // Normal chronological live-streaming timelines incur zero extra `measure()`
+  // calls or DOM queries.
+  let nonMonotonicSequence = false;
+  let hasAnySettled = false;
+  let prevSequence = -1;
+  const firstAt = ordered[0]?.at;
+  const hasMultipleTimestamps = firstAt !== undefined && newestAt !== undefined && firstAt < newestAt;
+  for (const entry of ordered) {
+    if (entry.sequence < prevSequence) nonMonotonicSequence = true;
+    prevSequence = entry.sequence;
+    if (entry.settledKey !== undefined) hasAnySettled = true;
+  }
+  const needsGeometry = nonMonotonicSequence || (hasMultipleTimestamps && hasAnySettled);
+  let geometry: {
+    mountedKeys: Set<string>;
+    boxes: Map<Entry, ViewBox>;
+    unmeasuredMaxAt: number;
+    columnLowest: Array<{ box: ViewBox; entry: Entry; bottom: number }>;
+  } | null = null;
+  const ensureGeometry = () => {
+    if (geometry) return geometry;
+    const mountedKeys = new Set<string>();
+    const boxes = new Map<Entry, ViewBox>();
+    let unmeasuredMaxAt = -Infinity;
+    const columnLowest: Array<{ box: ViewBox; entry: Entry; bottom: number }> = [];
+    for (const entry of ordered) {
+      if (entry.callId !== undefined) mountedKeys.add(entry.callId);
+      if (entry.settledKey !== undefined) mountedKeys.add(entry.settledKey);
+      const box = measuredBoxes.has(entry) ? measuredBoxes.get(entry)! : (entry.measure?.() ?? null);
+      if (box && box.height > 0) {
+        boxes.set(entry, box);
+        const bottom = box.top + box.height;
+        const column = columnLowest.find((col) => sharesColumn(col.box, box));
+        if (!column) {
+          columnLowest.push({ box, entry, bottom });
+        } else if (bottom > column.bottom) {
+          column.box = box;
+          column.entry = entry;
+          column.bottom = bottom;
+        }
+      } else if (entry.at > unmeasuredMaxAt) {
+        unmeasuredMaxAt = entry.at;
+      }
+    }
+    geometry = { mountedKeys, boxes, unmeasuredMaxAt, columnLowest };
+    return geometry;
+  };
   let lowestKey: string | null | undefined;
   let run: ToolRun | null = null;
   const close = () => {
@@ -855,7 +935,8 @@ function toolSlots(timeline: AgentTimeline): Map<Entry, ToolSlot> {
       const key = member.callId ?? member.settledKey;
       if (key !== undefined) own.add(key);
     }
-    run.anythingBelow = lowest.at < newestAt! || settledAfter(timeline.agentId, lowest.at, own);
+    const hasSettledAfter = settledAfter(timeline.agentId, lowest.at, own);
+    run.anythingBelow = lowest.at < newestAt! || hasSettledAfter;
     if (!run.anythingBelow && lowest.callId !== undefined) {
       const ties = lowest.settledKey === undefined ? callTies : settledTies;
       const same = ties.byKey.get(tieKey(lowest)!);
@@ -871,6 +952,31 @@ function toolSlots(timeline: AgentTimeline): Map<Entry, ToolSlot> {
           if (lowestKey === undefined) lowestKey = lowestTiedKey(timeline, lowest.at);
           run.anythingBelow = lowestKey === null || !own.some((entry) => tieKey(entry) === lowestKey);
         }
+      }
+    }
+    // Issue #159: parallel/overlapping tool updates can give an earlier row a
+    // newer timestamp than the physically last tool row, or a stale settled
+    // high-water mark can outlive an unmounted row.
+    if (run.anythingBelow && (lowest.at < newestAt! || hasSettledAfter)) {
+      const head = run.members[0]!;
+      if (needsGeometry) {
+        const { mountedKeys, boxes, unmeasuredMaxAt, columnLowest } = ensureGeometry();
+        const viewers = [head, ...(copies.get(head) ?? [])];
+        const placed = viewers.find((viewer) => boxes.has(viewer));
+        const headBox = placed ? boxes.get(placed) : undefined;
+        if (placed && headBox) {
+          const isLowestInColumn = columnLowest.every((col) =>
+            !sharesColumn(col.box, headBox) || col.entry === placed || col.bottom <= headBox.top + 1);
+          if (isLowestInColumn) {
+            if (isImmediatelyBeforeHostFooter(placed.view?.())) {
+              run.anythingBelow = false;
+            } else if (unmeasuredMaxAt <= lowest.at && !unmountedSettledAfter(timeline.agentId, lowest.at, own, mountedKeys)) {
+              run.anythingBelow = false;
+            }
+          }
+        }
+      } else if (last === ordered.length - 1 && hasSettledAfter && isImmediatelyBeforeHostFooter(head.view?.())) {
+        run.anythingBelow = false;
       }
     }
     run.rowBelow = rowBelow[last]!;
@@ -1066,6 +1172,7 @@ export function useTimelineToolGroup(
     callId: tool.callId,
     stamp,
     measure: view ? () => viewBox(view.current) : undefined,
+    view: view ? () => view.current : undefined,
   }), [agentId, at]);
   const single = useMemo(() => [tool], [tool]);
   useLayoutEffect(() => addEntry(agentId, entry), [agentId, entry]);
