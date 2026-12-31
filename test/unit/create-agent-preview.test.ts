@@ -8,7 +8,7 @@ vi.mock("react-native", () => import("./helpers/rn-mock"));
 const clipboard = vi.hoisted(() => ({ copyText: vi.fn(async (_text: string) => {}), show: vi.fn(), error: vi.fn() }));
 vi.mock("@getpaseo/plugin/client/ui", async () => {
   const rn = await import("./helpers/rn-mock");
-  return { Icon: rn.View, ScrollView: rn.ScrollView, TextInput: rn.TextInput,
+  return { ProviderIcon: "ProviderIcon", Icon: rn.View, ScrollView: rn.ScrollView, TextInput: rn.TextInput,
     copyText: clipboard.copyText, useToast: () => ({ show: clipboard.show, error: clipboard.error }) };
 });
 const host = vi.hoisted(() => {
@@ -543,14 +543,30 @@ describe("needs-permission card", () => {
       agentMessage: { event: "permission-required", sender: { id: agentId, title: "Builder" }, text } });
   }
 
-  it("opens by default inside a warning border and shows the command, not the model-facing instruction", () => {
+  it.each(["web", "ios", "android"])("keeps the warning visible and expands a tool request only on demand on %s", (os) => {
+    (globalThis as { __rnMockOS?: string }).__rnMockOS = os;
+    const data = permissionView();
+    expect(defaultToolExpanded(data, "expand-failed")).toBe(false);
     act(() => { renderer = TestRenderer.create(React.createElement(ToolCallout, {
-      data: permissionView(), tokens, defaultExpanded: defaultToolExpanded(permissionView(), "collapsed") })); });
+      data, tokens, defaultExpanded: defaultToolExpanded(data, "collapsed") })); });
+    const header = () => renderer!.root.findByType(DisclosureHeader).props;
+    expect(header()).toMatchObject({ expanded: false, verb: "Needs permission" });
+    const summary = textOf(renderer!.toJSON());
+    expect(summary).toContain("Builder");
+    expect(summary).toContain("Bash");
+    expect(summary).not.toContain("rm -rf out");
+    expect(summary).not.toContain("perm-7");
+    act(() => header().onToggle());
+    expect(header().expanded).toBe(true);
     const text = textOf(renderer!.toJSON());
     expect(text).toContain("rm -rf out");
     expect(text).toContain("perm-7");
     expect(text).not.toContain("respond_to_permission");
     expect(text).not.toContain("<permission-request>");
+    act(() => header().onToggle());
+    expect(header().expanded).toBe(false);
+    expect(textOf(renderer!.toJSON())).not.toContain("rm -rf out");
+    expect(host.respondToPermission).not.toHaveBeenCalled();
   });
 
   it("shows a request without answering it: no buttons, a note naming where to answer", () => {
@@ -586,6 +602,7 @@ describe("needs-permission card", () => {
 
   it("draws a question's options read-only, even while the agent waits", () => {
     host.agent = { status: "running", attentionReason: "permission" };
+    expect(defaultToolExpanded(questionView(), "collapsed")).toBe(true);
     act(() => { renderer = TestRenderer.create(preview(questionView())); });
     const text = textOf(renderer!.toJSON());
     expect(text).toContain("按此计划实施？");
@@ -606,6 +623,7 @@ describe("needs-permission card", () => {
         actions: [{ id: "keep", label: "Keep planning", behavior: "deny" }, { id: "implement", label: "Implement", behavior: "allow", variant: "primary" }] } })}\n</permission-request>`;
     const view = classifyTool({ name: "agent_message", callId: "plan", status: "completed", detail: { type: "plain_text", text },
       agentMessage: { event: "permission-required", sender: { id: agentId, title: "Builder" }, text } });
+    expect(defaultToolExpanded(view, "collapsed")).toBe(true);
     act(() => { renderer = TestRenderer.create(preview(view)); });
     expect(textOf(renderer!.toJSON())).toContain("Ship it");
     expect(renderer!.root.findAllByProps({ testID: "permission-action-implement" })).toHaveLength(0);

@@ -12,6 +12,7 @@
  * details off it opens under the card. Line counts are the turn's edit events
  * added up, not the file's net change, and are measured once per call.
  */
+import { createFlag, type Flag } from "../ui/flag";
 import { timelineActionFill, timelineActionRadius, useTimelineActionVisibility } from "../ui/timeline-actions";
 import { SHEET_EDGE } from "../ui/tokens/sheet";
 import { TOOLBAR_METRICS, TOOLBAR_TOOLTIP_MS, ToolbarButton, TooltipBubble } from "../ui/toolbar-button";
@@ -391,7 +392,7 @@ const FailedCallsPill = memo(function FailedCallsPill({ count, tooltipLabel, acc
         onPress={(event) => { event.stopPropagation(); setTipOpen(false); onPress(); }}
         {...(Platform.OS === "web" ? null : hoverProps)}
         style={({ pressed }) => [styles.failedPill,
-          (hovered || pressed) && { backgroundColor: mix(tokens.v2.surfaceCode, tokens.danger, pressed ? (tokens.isDark ? 0.24 : 0.18) : (tokens.isDark ? 0.2 : 0.14)) }]}>
+          (hovered || pressed) && { backgroundColor: mix(tokens.v2.surfaceCode, tokens.danger, pressed ? (tokens.isDark ? 0.2 : 0.16) : (tokens.isDark ? 0.14 : 0.1)) }]}>
         <RowIcon name="X" size={FAILED_PILL_ICON} color={ink} />
         <Text selectable={false} numberOfLines={1} style={styles.failedPillLabel}>{count}</Text>
       </Pressable>
@@ -493,31 +494,6 @@ function WorkDetails({ agentId, at, workKey, calls, intent, text, tokens, compac
     </HoverPreviewBody>
   </>;
 }
-
-interface Flag {
-  get(): boolean;
-  set(value: boolean): void;
-  subscribe(listener: () => void): () => void;
-}
-
-/** A boolean one component writes and another reads, without redrawing what lies between them. */
-function createFlag(): Flag {
-  let value = false;
-  const listeners = new Set<() => void>();
-  return {
-    get: () => value,
-    set(next) {
-      if (next === value) return;
-      value = next;
-      listeners.forEach((listener) => listener());
-    },
-    subscribe(listener) {
-      listeners.add(listener);
-      return () => { listeners.delete(listener); };
-    },
-  };
-}
-
 
 /** The rule under the bar: 0.5 pt. Chrome draws a border under 1 CSS px a whole pixel, so the web insets a shadow. */
 const BAR_RULE = 0.5;
@@ -1088,12 +1064,8 @@ function createCardStyles(tokens: ExtendedThemeTokens) {
     filterSideInset: { paddingHorizontal: WORK_SIDE_INSET },
     failedPillAnchor: { position: "relative", flexShrink: 0 },
     failedPillRaised: { zIndex: 2 },
-    // The border comes out of the padding.
     failedPill: { flexShrink: 0, flexDirection: "row", alignItems: "center", gap: 3,
-      minHeight: 20, paddingLeft: 6, paddingRight: 7, paddingVertical: 1, borderRadius: 999,
-      borderWidth: StyleSheet.hairlineWidth,
-      backgroundColor: mix(tokens.v2.surfaceCode, tokens.danger, tokens.isDark ? 0.14 : 0.1),
-      borderColor: mixBorder(tokens.border, tokens.danger, tokens.isDark ? 0.34 : 0.26) },
+      minHeight: 20, paddingHorizontal: 5, marginRight: -5, paddingVertical: 1, borderRadius: 999 },
     failedPillLabel: { color: failedBadgeInk(tokens),
       fontFamily: tokens.fontUi, fontWeight: "500", fontSize: block.meta.size, lineHeight: block.meta.lineHeight + 2,
       fontVariant: ["tabular-nums"], ...unselectable },
@@ -1101,6 +1073,7 @@ function createCardStyles(tokens: ExtendedThemeTokens) {
     failedPillTipAbove: { bottom: "100%", marginBottom: space.xs },
     failedPillTipBelow: { top: "100%", marginTop: space.xs },
     failedPillTipText: { color: tokens.foreground, fontFamily: tokens.fontUi, fontSize: UI_SCALE.base, lineHeight: KIND_TIP_LINE, ...unselectable },
+    // The border comes out of the padding.
     chip: { justifyContent: "center", paddingVertical: space.xs - StyleSheet.hairlineWidth,
       paddingHorizontal: space.sm + 2 - StyleSheet.hairlineWidth, borderRadius: 999,
       borderWidth: StyleSheet.hairlineWidth, borderColor: mixBorder(tokens.border, tokens.foreground, tokens.isDark ? 0.08 : 0.05) },

@@ -430,7 +430,8 @@ Every tool call, notice and grouped call is one disclosure row (`DISCLOSURE_HEAD
   its text is selectable. `rowLabelStyle` may hide the verb or the icon; the slot stays, so the
   text column never moves. The current-row marker uses the same 6 pt radius.
 - **Expanding**: tools start collapsed. A failure opens when the reader chose to expand failures,
-  and a child agent that needs permission always opens. The body is a `surface1` slab, radius 6,
+  and child tool requests keep their warning row visible with the details folded. Questions,
+  plans and mode changes start open. The body is a `surface1` slab, radius 6,
   padded 8 × 12, 2 above and 6 below, with no frame; a permission or warning body adds a 1 pt
   border mixed 45% toward warning (`permissionBorder`). The body fades in and the row keeps its
   place in the inverted native list (`useScrollAnchor`). A card taller than 60% of the viewport

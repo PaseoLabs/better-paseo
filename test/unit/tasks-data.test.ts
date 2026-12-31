@@ -5,7 +5,7 @@ import TestRenderer, { act } from "react-test-renderer";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { PaseoAgentListOptions, PaseoProject, PaseoProviderModelsResult } from "@getpaseo/client";
 import { activeStopChildren, stopTargets } from "../../client/tasks/actions/stop-targets";
-import { ATTENTION_CLEAR_HOLD_MS, LIST_RECOVERY_DELAYS_MS, START_IDLE_HOLD_MS, START_INIT_HOLD_MS, filterLanes, holdTasks, releaseTasksHolds, setLabelDefinitionsLoader, setTasksArchivedLane, setLastTurnLoader, setParentOriginsLoader, setProjectIconsLoader, setReadMarksLoader, setSubagentArchiveMarksLoader, setSubagentLoader, setTasksSyncLoader, setSubagentMarksLoader, useTaskCounts, useTasks, withActiveSubtasks, type CountScope, withLastTurn, withReadMark, withSubagentCards, withSubagents, withUnreadMark, setUnreadMarksLoader, setUnreadClearer, openedTask, planTitle, type LastTurnLoader, type TasksHandle } from "../../client/tasks/data";
+import { ATTENTION_CLEAR_HOLD_MS, LIST_RECOVERY_DELAYS_MS, START_IDLE_HOLD_MS, START_INIT_HOLD_MS, filterLanes, summarizeCountLanes, holdTasks, releaseTasksHolds, resetTaskStores, setLabelDefinitionsLoader, setTasksArchivedLane, setLastTurnLoader, setParentOriginsLoader, setProjectIconsLoader, setReadMarksLoader, setSubagentArchiveMarksLoader, setSubagentLoader, setTasksSyncLoader, setSubagentMarksLoader, useTaskCounts, useTasks, withActiveSubtasks, type CountScope, withLastTurn, withReadMark, withSubagentCards, withSubagents, withUnreadMark, setUnreadMarksLoader, setUnreadClearer, openedTask, planTitle, type LastTurnLoader, type TasksHandle } from "../../client/tasks/data";
 
 import type { ProviderSubagent } from "../../shared/tasks-rpc";
 import { buildFilterOptions, shownFilterOptions } from "../../client/tasks/board/filter-options";
@@ -141,6 +141,25 @@ async function mountTasks(fake: Fake, doneWindow: "24h" | "7d" | "all" = "24h", 
   });
   return { get current() { return current; }, renderer, unmount: () => act(() => renderer.unmount()) };
 }
+
+it("retires warm stores and in-flight data before a new role uses the same client", async () => {
+  const fake = createFakePaseo({ agents: [activeAgent("prior", { status: "running" })], workspaces: [workspace()] });
+  const owner = await mountTasks(fake);
+  expect(owner.current.byId.has("prior")).toBe(true);
+  holdTasks(fake.paseo, "linger", 30_000);
+  resetTaskStores();
+  await owner.unmount();
+  expect(fake.openSubscriptions()).toBe(0);
+  const release = fake.holdSnapshotAnswers();
+  const reader = await mountTasks(fake);
+  try {
+    expect(reader.current.byId.has("prior")).toBe(false);
+    await act(async () => release());
+    expect(reader.current.byId.has("prior")).toBe(true);
+  } finally {
+    await reader.unmount();
+  }
+});
 
 it("keeps projectless workspaces selectable without an empty project label", async () => {
   const standalone = { ...workspace(), projectId: null, projectDisplayName: null, projectRootPath: null, projectKind: null };
@@ -7432,16 +7451,77 @@ describe("Tasks data store", () => {
     }
   });
 
-  it.each([false, true])("backfills one cold Claude zero-token turn after a positive snapshot (while ledger read is pending: %s)", async (pending) => {
+  it.each([
+    { retry: false, tokens: undefined },
+    { retry: true, tokens: undefined },
+    { retry: true, tokens: { inputTokens: 12, outputTokens: 8 } },
+  ])("moves a loaded Antigravity quota failure to review and drops it after success (%j)", async ({ retry, tokens }) => {
     const now = Date.now();
-    const turn = { agentId: "cold-claude", startedAt: now - 60_000, endedAt: now - 30_000 };
+    const turn = { agentId: "quota", endedAt: now - 40_000 };
+    const error = "⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 1h40m17s.";
+    const loader = vi.fn<LastTurnLoader>().mockResolvedValueOnce([{ ...turn, tokens }]);
+    if (retry) loader.mockResolvedValueOnce([{ ...turn, tokens }]);
+    loader.mockResolvedValueOnce([{ ...turn, error }])
+      .mockResolvedValue([{ ...turn, endedAt: now - 5_000 }]);
+    setLastTurnLoader(loader);
+    const cold = activeAgent(turn.agentId, { provider: "antigravity", status: "idle", lastUserMessageAt: recentIso(60_000),
+      lastUsage: { inputTokens: 12, outputTokens: 8 }, updatedAt: recentIso(40_000) });
+    const warm = { ...cold, capabilities: { ...cold.capabilities, supportsStreaming: true }, updatedAt: recentIso(30_000) };
+    const fake = createFakePaseo({ agents: [cold], workspaces: [workspace()] });
+    const mounted = await mountTasks(fake);
+    try {
+      await settleWorkspaceCheck();
+      await act(async () => fake.upsertAgent(warm));
+      await settleWorkspaceCheck();
+      if (retry) {
+        expect(loader).toHaveBeenCalledTimes(2);
+        await act(async () => fake.upsertAgent({ ...warm, updatedAt: recentIso(20_000) }));
+        await settleWorkspaceCheck();
+      }
+      expect(mounted.current.byId.get(cold.id)).toMatchObject({ lane: "review", status: "failed", error });
+      await act(async () => fake.upsertAgent({ ...warm, lastUserMessageAt: recentIso(10_000), updatedAt: recentIso(5_000) }));
+      await settleWorkspaceCheck();
+      await act(async () => fake.pushAgentSnapshot(cold));
+      expect(mounted.current.byId.get(cold.id)).toMatchObject({ lane: "done", status: "done", error: null });
+    } finally {
+      mounted.unmount();
+      setLastTurnLoader(null);
+    }
+  });
+
+  it("applies the named Claude family when a turn lookup lands after the daemon failure", async () => {
+    const error = "API Error: 529 Overloaded";
+    const target = activeAgent("named-failure", { provider: "work", status: "error", lastError: error,
+      lastUserMessageAt: recentIso(60_000), updatedAt: recentIso(30_000) });
+    let release!: (turns: Awaited<ReturnType<LastTurnLoader>>) => void;
+    setLastTurnLoader(() => new Promise((resolve) => { release = resolve; }));
+    const mounted = await mountTasks(createFakePaseo({ agents: [target], workspaces: [workspace()] }));
+    try {
+      await settleWorkspaceCheck();
+      const card = () => mounted.current.byId.get(target.id);
+      expect(card()).toMatchObject({ status: "failed", error });
+      const scope = { filters: { ...EMPTY_FILTERS, providers: ["codex"] } };
+      const { counts } = summarizeCountLanes(mounted.current.lanes, true, scope);
+      expect(counts.hidden?.[0]?.id).toBe(target.id);
+      await act(async () => release([{ agentId: target.id, endedAt: Date.parse(target.updatedAt), error, claudeInstance: true }]));
+      expect(card()).toMatchObject({ status: "failed", error, provider: "work", errorProvider: "claude" });
+      expect(summarizeCountLanes(mounted.current.lanes, true, scope, counts).counts.hidden?.[0]?.errorProvider).toBe("claude");
+    } finally {
+      mounted.unmount();
+      setLastTurnLoader(null);
+    }
+  });
+
+  it.each([[false, "claude"], [true, "claude"], [true, "work"]] as const)("backfills one cold Claude zero-token turn (pending: %s, provider: %s)", async (pending, provider) => {
+    const now = Date.now();
+    const turn = { agentId: "cold-claude", startedAt: now - 60_000, endedAt: now - 30_000, claudeInstance: provider === "work" };
     const ordinaryTurn = { ...turn, agentId: "ordinary-claude", tokens: { inputTokens: 10, outputTokens: 2 } };
     let release!: (turns: Awaited<ReturnType<LastTurnLoader>>) => void;
     const loader = vi.fn<LastTurnLoader>()
       .mockImplementationOnce(() => new Promise((resolve) => { release = resolve; }))
       .mockResolvedValue([{ ...turn, error: "Usage limit reached" }]);
     setLastTurnLoader(loader);
-    const cold = activeAgent(turn.agentId, { status: "idle", lastUserMessageAt: new Date(turn.startedAt).toISOString(), updatedAt: recentIso(30_000) });
+    const cold = activeAgent(turn.agentId, { provider, status: "idle", lastUserMessageAt: new Date(turn.startedAt).toISOString(), updatedAt: recentIso(30_000) });
     const peer = { ...cold, id: ordinaryTurn.agentId };
     const warm = { ...cold, capabilities: { ...cold.capabilities, supportsStreaming: true }, updatedAt: recentIso(20_000) };
     const fake = createFakePaseo({ agents: [cold, peer], workspaces: [workspace()] });
@@ -7466,6 +7546,7 @@ describe("Tasks data store", () => {
       await settleWorkspaceCheck();
       expect(loader.mock.calls.slice(1)).toEqual([[[cold.id]]]);
       expect(mounted.current.byId.get(cold.id)?.error).toBe("Usage limit reached");
+      if (provider === "work") expect(mounted.current.byId.get(cold.id)?.errorProvider).toBe("claude");
       await act(async () => fake.upsertAgent({ ...warm, updatedAt: recentIso(10_000) }));
       await settleWorkspaceCheck();
       expect(loader).toHaveBeenCalledTimes(2);
@@ -11732,6 +11813,39 @@ describe("Tasks data store, archived lane", () => {
       }
     } finally {
       mounted.unmount();
+    }
+  });
+
+  it("warns once per tasks.sync disconnect and keeps polling through recovery", async () => {
+    const fake = createFakePaseo({ agents: [], workspaces: [workspace()] });
+    const failure = new Error("Invalid sync response");
+    const sync = vi.fn()
+      .mockRejectedValueOnce(new Error("Transport not connected"))
+      .mockRejectedValueOnce(new Error("Transport closed (code 1005)"))
+      .mockRejectedValueOnce(new Error("Connection timed out"))
+      .mockResolvedValueOnce({ reads: [], unreads: [], origins: null })
+      .mockRejectedValueOnce(Object.assign(new Error("Connection timed out"), { name: "DaemonConnectionError" }))
+      .mockRejectedValueOnce(failure);
+    setTasksSyncLoader(sync);
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    const mounted = await mountTasks(fake, "all");
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      await act(async () => { await vi.advanceTimersByTimeAsync(30_001); });
+      expect(sync).toHaveBeenCalledTimes(3);
+      expect(warn).toHaveBeenCalledExactlyOnceWith("[better-paseo] tasks.sync disconnected");
+      expect(error).not.toHaveBeenCalled();
+      await act(async () => { await vi.advanceTimersByTimeAsync(45_000); });
+      expect(sync).toHaveBeenCalledTimes(6);
+      expect(warn).toHaveBeenCalledTimes(2);
+      expect(error).toHaveBeenCalledExactlyOnceWith("[better-paseo] tasks.sync", failure);
+    } finally {
+      mounted.unmount();
+      setTasksSyncLoader(null);
+      vi.useRealTimers();
+      warn.mockRestore();
+      error.mockRestore();
     }
   });
 

@@ -5,7 +5,7 @@ import type { PluginScreenProps } from "@getpaseo/plugin/client";
 import type { PluginTheme } from "@getpaseo/plugin";
 import { TaskText as Text, HOST_FONT as F, HOST_LINE, laneTitle, TasksTypography, TasksTypographyScale, useTasksFontScale, taskControlHeight } from "../typography";
 import { StatusIcon, taskTokens, type CardCallbacks } from "../cards";
-import { LANE_ORDER, LANE_STATUS, hostKeyOf, isHistoryLane, openOnHost, searchMessageKey, taskKey, taskKeyOn, type LaneId, type LaneModel, type TaskCard, type TaskHost } from "../model";
+import { LANE_ORDER, LANE_STATUS, hostKeyOf, isHistoryLane, openOnHost, searchMessageKey, searchMessageKeyOn, taskKey, type LaneId, type LaneModel, type TaskCard, type TaskHost } from "../model";
 
 import { useReducedMotion } from "../../ui/use-reduced-motion";
 import { holdHostGestures } from "../../ui/hold-host-gestures";
@@ -31,6 +31,7 @@ import { DetailsSidebar } from "./details-sidebar";
 import { selectedCard, selectionReady, useSelectionGone } from "./selected-card";
 import { SidebarFileBleed } from "../../details/file-preview";
 import { BoardTips, tipProps } from "../cards/card-hints";
+import { isChatControl, isChatEditor } from "../cards/detail-chat";
 import { LaneMotionLayer, LaneMotionProvider, scrollNode, useLaneCovered, useLaneMotion, useLaneTarget } from "./lane-motion";
 import { laneChurn } from "./lane-motion-plan";
 import { LaneSwap, useLaneSlide, useLaneWidth } from "./lane-resize";
@@ -548,7 +549,7 @@ export function DesktopBoard(props: {
     const active = document.activeElement as HTMLElement | null;
     if (root?.querySelector?.('[data-testid="task-card-menu"]')) return;
     if (active && active !== document.body && root && !root.contains(active)) return;
-    if (isTyping(active)) return;
+    if (isTyping(active) || isChatControl(active)) return;
     const now = onScreen.current;
     const domCard = focusedTaskCard(root);
     // The card in focus, on its host and subagent scope: once another task holds its id, the keys act on nothing.
@@ -578,7 +579,7 @@ export function DesktopBoard(props: {
     }
     if (result.effect === "cancel") {
       for (const id of LANE_ORDER) {
-        for (const card of now.board.lanes[id].cards) if (now.board.stop.phase(card.id) === "confirming") now.board.stop.cancel(card.id);
+        for (const card of now.board.lanes[id].cards) if (now.board.stop.phase(taskKey(card)) === "confirming") now.board.stop.cancel(taskKey(card));
       }
     }
     return true;
@@ -730,8 +731,9 @@ export function DesktopBoard(props: {
       const root = rootRef.current as unknown as HTMLElement | null;
       if (root?.querySelector?.('[data-testid="task-card-menu"]')) return;
       const active = document.activeElement as HTMLElement | null;
-      const inBoard = !!active && !!root && root.contains(active);
       const disarmed = latest.current.board.stop.cancelAll();
+      if (active && isChatControl(active) && !isChatEditor(active)) return;
+      const inBoard = !!active && !!root && root.contains(active);
       if (inBoard && latest.current.searchExpanded) {
         setSearchOpen(false);
         event.preventDefault();
@@ -932,7 +934,7 @@ export function DesktopBoard(props: {
                       callbacks={callbacks}
                       theme={theme}
                       focusIndex={focus?.lane === id ? focus.index : null}
-                      currentId={open && selectedLane === id && selection.id !== null ? (selection.subagentParentId != null ? `${taskKeyOn(selection.id, selection.host ?? null)}\u0000sub\u0000${selection.subagentParentId}` : taskKeyOn(selection.id, selection.host ?? null)) : null}
+                      currentId={open && selectedLane === id && selection.id !== null ? searchMessageKeyOn(selection.id, selection.host ?? null, selection.subagentParentId) : null}
                       listRef={publishList[id]}
                       breathing={breathing}
                       room={laneRoom}

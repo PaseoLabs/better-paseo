@@ -3,6 +3,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { Lexer } from "../../client/vendor/marked";
 import { nativeProseSource, escapeProse, escapeStandaloneProse, groupNativeParagraphs, nativeBlockSource, nativeList } from "../../client/components/markdown/render/native-prose-source";
 
+import { webLinkSites } from "../../client/components/markdown/render/native-prose-source";
 const copy = vi.hoisted(() => vi.fn(async () => true));
 const readText = vi.hoisted(() => vi.fn(async ({ path }: { path: string }) => ({ path, text: "file contents" as string | null, bytes: 13 as number | null, error: null as string | null, errorKind: undefined as "missing" | undefined })));
 const openPath = vi.hoisted(() => vi.fn(async () => ({ error: null })));
@@ -11,7 +12,7 @@ const input = vi.hoisted(() => ({ hover: false }));
 vi.mock("../../client/ui/use-input-capabilities", () => ({
   useInputCapabilities: () => ({ hover: input.hover, touch: !input.hover, compact: false, native: !input.hover }),
 }));
-vi.mock("react-native", async () => ({ ...await import("./helpers/rn-mock"), UIManager: { hasViewManagerConfig: () => true } }));
+vi.mock("react-native", () => import("./helpers/rn-mock"));
 vi.mock("../../client/ui/use-copy", () => ({ useCopy: () => ({ copy }) }));
 const hostMarkdownControl = vi.hoisted(() => ({
   available: false,
@@ -41,7 +42,7 @@ vi.mock("@getpaseo/plugin/client/ui", async () => {
 const openExternalUrl = vi.hoisted(() => vi.fn(async () => {}));
 // The SDK keeps its RPC callback stable while context and contract are unchanged.
 const emptyRpc = vi.hoisted(() => async () => null);
-vi.mock("@getpaseo/plugin/client", () => ({ useSettings: () => ({ data: undefined }), useRpc: (rpc?: { name?: string }) => rpc?.name === "file.text" ? readText : rpc?.name === "file.reveal" ? openPath : emptyRpc, usePaseo: () => null, openExternalUrl }));
+vi.mock("@getpaseo/plugin/client", () => ({ useWorkspaceLayout: () => ({ open: vi.fn() }), useSettings: () => ({ data: undefined }), useRpc: (rpc?: { name?: string }) => rpc?.name === "file.text" ? readText : rpc?.name === "file.reveal" ? openPath : emptyRpc, usePaseo: () => null, openExternalUrl }));
 await import("./helpers/quiet-renderer");
 const { default: TestRenderer, act } = await import("react-test-renderer");
 const { MarkdownView } = await import("../../client/components/markdown/markdown-view");
@@ -69,6 +70,17 @@ const colors = { surface0: "#181818", surface1: "#222222", surface2: "#333333", 
 const tokens = buildThemeTokens(colors);
 const metrics = variantMetrics("document", 16);
 const context = { tokens, metrics, styles: buildStyles(tokens, "document", metrics), variant: "document" as const, collapseCode: false };
+it("reuses immutable native prose on remount without freezing favicon results", () => {
+  const paragraph = Lexer.lexInline("Hello **there** and `src/main.ts`");
+  const list = Lexer.lex("- one\n- two");
+  expect(nativeProseSource(paragraph)).toBe(nativeProseSource(paragraph));
+  expect(nativeBlockSource(list)).toBe(nativeBlockSource(list));
+  const links = Lexer.lexInline("[example](https://example.org)");
+  expect(webLinkSites(links)).toBe(webLinkSites(links));
+  expect(nativeProseSource(links, () => null).markdown).not.toContain("icon.png");
+  expect(nativeProseSource(links, () => "https://example.org/icon.png").markdown).toContain("icon.png");
+});
+
 const inline = (source: string) => Lexer.lexInline(source, { gfm: true });
 
 describe("native prose source", () => {
@@ -635,7 +647,7 @@ describe("search decoration in Markdown", () => {
     const marks = renderer.root.findAll((node) => typeof node.type === "string" && (node.type === "mark" || node.props.style?.backgroundColor === "#FBE7A1"));
     expect(marks.length).toBeGreaterThanOrEqual(4);
     expect(native(renderer)).toHaveLength(0);
-    if (platform === "ios") expect(renderer.root.findAll((node) => String(node.type) === "RNUITextViewChild" && node.props.text === "Sche").length).toBeGreaterThan(0);
+    if (platform === "ios") expect(marks.some((node) => node.children.includes("Sche"))).toBe(true);
     await act(async () => renderer.update(React.createElement(MarkdownView, { text: source, tokens, variant: "compact" })));
     expect(renderer.root.findAll((node) => String(node.type) === "mark")).toHaveLength(0);
     await act(async () => renderer.unmount());

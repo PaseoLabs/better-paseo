@@ -34,7 +34,7 @@ import { reachesStop } from "../actions/stop-targets";
 import { matchesTaskSearch } from "./search";
 import { setRouteOwner } from "./route-owner";
 export { ownerApi } from "./route-owner";
-import { LANE_ORDER, hostKeyOf, inHostScope, isHistoryLane, remoteCard, searchMessageKey, settledAt, taskKey, type BoardCounts, type BoardFilters, type LaneId, type LaneModel, type StatusKind, type TaskCard, type TaskChild, type TaskHost, type TaskLabel, type TaskTiming, type TaskUsage } from "../model";
+import { LANE_ORDER, hostKeyOf, inHostScope, isHistoryLane, remoteCard, searchMessageKey, settledAt, taskKey, taskKeyOn, type BoardCounts, type BoardFilters, type LaneId, type LaneModel, type StatusKind, type TaskCard, type TaskChild, type TaskHost, type TaskLabel, type TaskTiming, type TaskUsage } from "../model";
 
 export interface WorkspaceOption {
   id: string;
@@ -636,14 +636,15 @@ interface TurnTokenLookup {
   failed?: boolean;
 }
 
-interface ColdClaudeTurn {
+interface ColdTurn {
   endedAt: number;
   attempted: boolean;
-  zeroResponses: number;
+  unconfirmedResponses: number;
   retryAfter?: number;
 }
 
 interface TurnError {
+  claudeInstance?: boolean;
   endedAt: number;
   message: string;
 }
@@ -947,7 +948,7 @@ function hiddenListChanged(previous: TaskCard, card: TaskCard): boolean {
     || previous.subagent?.subtitle !== card.subagent?.subtitle || previous.subagent?.type !== card.subagent?.type
     || was.projectName !== location.projectName || was.workspaceName !== location.workspaceName || was.workspaceTitle !== location.workspaceTitle
     || was.branch !== location.branch || was.folder !== location.folder
-    || previous.error !== card.error || previous.children.length !== card.children.length
+    || previous.error !== card.error || previous.errorProvider !== card.errorProvider || previous.children.length !== card.children.length
     || previous.labels.length !== card.labels.length
     || previous.labels.some((label, index) => label.name !== card.labels[index]?.name || label.color !== card.labels[index]?.color);
 }
@@ -1108,10 +1109,12 @@ export function withRecordedCost(usage: TaskUsage | null, cost: number | undefin
  * turn, or the agent working again, drops it.
  */
 export function withTurnError(card: TaskCard, turnError: TurnError | undefined): TaskCard {
-  if (!turnError || card.status === "failed" || (card.lane !== "done" && card.lane !== "review")) return card;
+  if (!turnError || (card.lane !== "done" && card.lane !== "review")) return card;
   const prompted = card.timing.lastUserMessageAt ? Date.parse(card.timing.lastUserMessageAt) : Number.NaN;
   if (turnError.endedAt < prompted) return card;
-  return { ...card, lane: "review", status: "failed", error: turnError.message };
+  if (card.status === "failed") return turnError.claudeInstance ? { ...card, errorProvider: "claude" } : card;
+  return { ...card, lane: "review", status: "failed", error: turnError.message,
+    ...(turnError.claudeInstance ? { errorProvider: "claude" } : {}) };
 }
 
 /**
@@ -1218,6 +1221,7 @@ function shallowCardEqual(left: TaskCard | undefined, right: TaskCard): boolean 
     left.modeLabel === right.modeLabel &&
     left.scheduled === right.scheduled &&
     left.error === right.error &&
+    left.errorProvider === right.errorProvider &&
     left.errorOccurredAt === right.errorOccurredAt &&
     left.stoppedManually === right.stoppedManually &&
     left.waitingOnSubtasks === right.waitingOnSubtasks &&
@@ -1478,13 +1482,29 @@ interface TaskStore {
   refreshUnreads(): void;
   refreshSubagentArchives(): void;
   refreshMarks(): Promise<boolean>;
+  beginRemoteMarks(): (snapshot: RpcOutput<typeof tasksSyncRpc>) => boolean;
   openedAgent(id: string): void;
   requestProjectIcon(projectId: string): void;
 }
 
-const stores = new WeakMap<PaseoApi, TaskStore>();
+let stores = new WeakMap<PaseoApi, TaskStore>();
+
+// The same client can outlive its permissions. Retire the entire store:
+// in-flight work still addresses the old one, never a new role's snapshot.
+export function resetTaskStores(): void {
+  releaseTasksHolds();
+  stores = new WeakMap();
+}
 /** Daemons of other hosts (`getPaseoClient`), read for the all-hosts board without this plugin's server. */
 const remoteApis = new WeakSet<PaseoApi>();
+const revokedApis = new WeakSet<PaseoApi>();
+
+// Re-grants always get a fresh API. An old board's cleanup must not keep
+// the revoked one warm, including a hold taken before revocation.
+export function revokeRemoteTasksApi(api: PaseoApi): void {
+  revokedApis.add(api);
+  stores.get(api)?.dropHolds();
+}
 /** An API that routes agent handles by host (`routeAgentsApi`), to the board's own API whose store it shares. */
 const routeBase = new WeakMap<PaseoApi, PaseoApi>();
 
@@ -1594,8 +1614,8 @@ function createStore(api: PaseoApi): TaskStore {
   let iconBatch: Map<string, Array<(icon: ProjectIconData | null) => void>> | null = null;
   const lastTurns = new Map<string, TurnSpan>();
   const turnTokenLookups = new Map<string, TurnTokenLookup>();
-  /** A cold zero-token ledger entry can get one error backfill when its session loads. */
-  const coldClaudeTurns = new Map<string, ColdClaudeTurn>();
+  /** A cold ledger entry can get one error backfill when its session loads. */
+  const coldTurns = new Map<string, ColdTurn>();
   /** The plugin server's error for each agent's latest recorded turn, when it had one. */
   const turnErrors = new Map<string, TurnError>();
   /** The cost each agent's latest costed turn ended on, as the plugin server recorded it. */
@@ -3603,7 +3623,7 @@ function createStore(api: PaseoApi): TaskStore {
     if (!needsTokens) turnTokenLookups.delete(agent.id);
     else if (retryLookup) lookup.failed = false;
     const needsLookup = newLookup || retryLookup;
-    const coldTurn = coldClaudeTurns.get(agent.id);
+    const coldTurn = coldTurns.get(agent.id);
     const canBackfill = coldTurn !== undefined && !coldTurn.attempted && known?.endedAt === coldTurn.endedAt &&
       turnErrors.get(agent.id)?.endedAt !== coldTurn.endedAt &&
       coldTurn.retryAfter !== (recordStamps.get(agent.id) ?? 0) &&
@@ -3642,22 +3662,22 @@ function createStore(api: PaseoApi): TaskStore {
     if (!loader) return;
     const loadBatch = (batch: string[]) => {
       const lookups = new Map(batch.map((id) => [id, turnTokenLookups.get(id)]));
-      const backfills = new Map<string, ColdClaudeTurn>();
-      const coldClaude = new Set(batch.filter((id) => {
+      const backfills = new Map<string, ColdTurn>();
+      const coldAgents = new Set(batch.filter((id) => {
         const agent = entries.get(id)?.agent;
-        if (agent?.provider !== "claude") return false;
+        if (!agent) return false;
         if (!canAutoReadTimeline(agent)) return true;
-        const coldTurn = coldClaudeTurns.get(id);
+        const coldTurn = coldTurns.get(id);
         if (coldTurn && !coldTurn.attempted) {
           coldTurn.attempted = true;
           backfills.set(id, coldTurn);
         }
         return false;
       }));
-      const retryBackfill = (id: string, backfill: ColdClaudeTurn, receivedZero = false) => {
-        if (coldClaudeTurns.get(id) !== backfill) return;
-        // One retry covers the cold race without polling legitimate zero-token turns.
-        if (receivedZero && ++backfill.zeroResponses > 1) return;
+      const retryBackfill = (id: string, backfill: ColdTurn, unconfirmed = false) => {
+        if (coldTurns.get(id) !== backfill) return;
+        // The server may still see a cold session. Retry once on a later snapshot.
+        if (unconfirmed && ++backfill.unconfirmedResponses > 1) return;
         backfill.attempted = false;
         // Require another accepted snapshot, including when the daemon read the agent as cold.
         backfill.retryAfter = recordStamps.get(id) ?? 0;
@@ -3679,24 +3699,27 @@ function createStore(api: PaseoApi): TaskStore {
               lookup.failed = false;
             }
             const knownError = turnErrors.get(turn.agentId);
-            const zero = !turn.error && turn.tokens?.inputTokens === 0 && turn.tokens.outputTokens === 0;
-            const coldZero = coldClaude.has(turn.agentId) && zero;
+            // Antigravity can stop at the limit with any usage, including none.
+            const mayNeedTail = !turn.error && (agent?.provider === "antigravity" ||
+              (turn.tokens?.inputTokens === 0 && turn.tokens.outputTokens === 0));
+            const readsTail = agent?.provider === "claude" || agent?.provider === "antigravity" || turn.claudeInstance;
+            const coldRead = readsTail && coldAgents.has(turn.agentId) && mayNeedTail;
             const backfill = backfills.get(turn.agentId);
-            const unconfirmed = zero && backfill?.endedAt === turn.endedAt;
+            const unconfirmed = mayNeedTail && backfill?.endedAt === turn.endedAt;
             if (unconfirmed) retryBackfill(turn.agentId, backfill, true);
             const errorChanged = turn.error
-              ? knownError?.message !== turn.error || knownError.endedAt !== turn.endedAt
-              : knownError !== undefined && (knownError.endedAt < turn.endedAt || !coldZero && !unconfirmed && knownError.endedAt === turn.endedAt);
+              ? knownError?.message !== turn.error || knownError.endedAt !== turn.endedAt || knownError.claudeInstance !== turn.claudeInstance
+              : knownError !== undefined && (knownError.endedAt < turn.endedAt || !coldRead && !unconfirmed && knownError.endedAt === turn.endedAt);
             if (errorChanged) {
-              if (turn.error) turnErrors.set(turn.agentId, { endedAt: turn.endedAt, message: turn.error });
+              if (turn.error) turnErrors.set(turn.agentId, { endedAt: turn.endedAt, message: turn.error, claudeInstance: turn.claudeInstance });
               else turnErrors.delete(turn.agentId);
             }
             const costChanged = turn.totalCostUsd !== undefined && turnCosts.get(turn.agentId) !== turn.totalCostUsd;
             if (costChanged) turnCosts.set(turn.agentId, turn.totalCostUsd!);
             if (newer) lastTurns.set(turn.agentId, { startedAt: turn.startedAt ?? null, endedAt: turn.endedAt });
-            if (agent && coldZero && (newer || known.endedAt === turn.endedAt) && knownError?.endedAt !== turn.endedAt &&
-                coldClaudeTurns.get(turn.agentId)?.endedAt !== turn.endedAt) {
-              coldClaudeTurns.set(turn.agentId, { endedAt: turn.endedAt, attempted: false, zeroResponses: 0 });
+            if (agent && coldRead && (newer || known.endedAt === turn.endedAt) && knownError?.endedAt !== turn.endedAt &&
+                coldTurns.get(turn.agentId)?.endedAt !== turn.endedAt) {
+              coldTurns.set(turn.agentId, { endedAt: turn.endedAt, attempted: false, unconfirmedResponses: 0 });
               // The positive snapshot may have arrived while the cold lookup was pending.
               if (canAutoReadTimeline(agent)) requestLastTurnFor(agent);
             }
@@ -3728,6 +3751,7 @@ function createStore(api: PaseoApi): TaskStore {
    * a read schedules the next poll.
    */
   let unsupportedSync: TasksSyncLoader | null = null;
+  let syncDisconnected = false;
   let agentMarksDueAt = Number.POSITIVE_INFINITY;
   function scheduleAgentMarks(delay: number) {
     if (!local || consumers === 0 || !(tasksSyncLoader || readMarksLoader || unreadMarksLoader || parentOriginsLoader)) return;
@@ -3756,6 +3780,11 @@ function createStore(api: PaseoApi): TaskStore {
           result = await sync({ originsSince: originsVersion });
         } catch (error) {
           if (run !== generation || sync !== tasksSyncLoader) return;
+          if (isTransientConnectionLoss(error) || /^Connection timed out\b/.test(error instanceof Error ? error.message : String(error))) {
+            if (!syncDisconnected) console.warn("[better-paseo] tasks.sync disconnected");
+            syncDisconnected = true;
+            return;
+          }
           // Only an absent method identifies a legacy server. Retry other failures next poll.
           if (!/does not contribute RPC tasks\.sync\b|unknown RPC (?:method: )?tasks\.sync\b/i.test(String(error))) {
             console.error("[better-paseo] tasks.sync", error);
@@ -3766,6 +3795,7 @@ function createStore(api: PaseoApi): TaskStore {
           return;
         }
         if (run !== generation || sync !== tasksSyncLoader) return;
+        syncDisconnected = false;
         batchUpdates(() => {
           applyAgentMarks(read, result.reads, unread, result.unreads, "agent");
           if (result.origins) applyOrigins(result.origins);
@@ -4864,17 +4894,6 @@ function createStore(api: PaseoApi): TaskStore {
     }
   }
 
-  function refreshWorkspaceCards(workspaceId: string) {
-    for (const [id, entry] of entries) {
-      if (entry.agent.workspaceId !== workspaceId) continue;
-      const workspace = workspaces.get(workspaceId);
-      const project = workspace?.projectId ? projects.get(workspace.projectId) : undefined;
-      baseCards.set(id, buildBaseCard(entry, workspace, project, colorNames, modelCatalogs.get(entry.agent.provider), project ? projectIcons.get(project.projectId) : undefined));
-      refreshFinalCard(id);
-      for (const childId of linkedChildrenOf(id)) refreshFinalCard(childId);
-    }
-  }
-
   function startBase() {
     const run: Run = { generation, tier: "base", tierRun: baseRun };
     statusReady = false;
@@ -5329,7 +5348,7 @@ function createStore(api: PaseoApi): TaskStore {
     iconRequests.clear();
     lastTurns.clear();
     turnTokenLookups.clear();
-    coldClaudeTurns.clear();
+    coldTurns.clear();
     turnErrors.clear();
     turnCosts.clear();
     lastTurnAsked.clear();
@@ -5355,6 +5374,7 @@ function createStore(api: PaseoApi): TaskStore {
     agentMarksTimer = null;
     agentMarksDueAt = Number.POSITIVE_INFINITY;
     agentMarksReadingRun = null;
+    syncDisconnected = false;
     subagentMarksInitialized = false;
 
     subagentsByParent.clear();
@@ -6282,10 +6302,25 @@ function createStore(api: PaseoApi): TaskStore {
     refreshUnreads,
     refreshSubagentArchives,
     refreshMarks,
+    beginRemoteMarks() {
+      const run = generation;
+      const read = ++readRequest;
+      const unread = ++unreadRequest;
+      return (snapshot) => {
+        if (local || run !== generation || revokedApis.has(api) || stores.get(api) !== store) return false;
+        if (!snapshot.reads || !snapshot.unreads) return false;
+        applyAgentMarks(read, snapshot.reads, unread, snapshot.unreads, "agent");
+        return true;
+      };
+    },
     openedAgent,
     requestProjectIcon,
   };
   return store;
+}
+
+export function beginRemoteMarks(api: PaseoApi) {
+  return getStore(api).beginRemoteMarks();
 }
 
 function getStore(given: PaseoApi): TaskStore {
@@ -6318,7 +6353,7 @@ export function useTasks(paseo: PaseoApi, options: TasksOptions, beforeRelease?:
   const subscribe = useMemo(() => (listener: () => void) => {
     const release = store.subscribe(listener, { board: true, done: options.includeDone, historyScan: "board" });
     return () => {
-      beforeRelease?.(paseo);
+      if (stores.get(baseApi(paseo)) === store) beforeRelease?.(paseo);
       release();
     };
   }, [store, paseo, options.includeDone, beforeRelease]);
@@ -6444,7 +6479,7 @@ export function setTasksArchivedLane(paseo: PaseoApi, on: boolean): void {
  * nothing.
  */
 export function holdTasks(paseo: PaseoApi, reason: TasksHoldReason, ms: number | null): void {
-  getStore(paseo).hold(reason, ms);
+  if (!revokedApis.has(baseApi(paseo))) getStore(paseo).hold(reason, ms);
 }
 
 /**
@@ -6671,24 +6706,42 @@ export function expandCountLanes(
   return out;
 }
 
-/** Pure sidebar count calculation from unfiltered active lanes; keeps `previous` while visible numbers and hidden cards hold. `hidden` compares against clearing all board filters (host filter included). */
+/** Clearing the filter bar leaves the subtask switch alone. */
+function hasBoardFilters(filters: BoardFilters): boolean {
+  return !!filters.hosts || !!filters.query.trim() || filters.workspaceIds.length > 0 || filters.providers.length > 0 || filters.labels.length > 0;
+}
+
+/**
+ * Keep `previous` while visible counts and hidden cards hold. `hidden` compares
+ * against clearing all filters including hosts. Treat `shown` as a shared,
+ * read-only snapshot, just like the result of `filterLanes`.
+ */
 export function summarizeCountLanes(
   lanes: Record<LaneId, LaneModel>,
   ready: boolean,
   scope?: CountScope,
   previous?: SidebarCounts | null,
   baselineLanes: Record<LaneId, LaneModel> = lanes,
-): { counts: SidebarCounts; questions: TaskCard[] } {
-  const shown = scope ? filterLanes(lanes, scope.filters, scope.firstMessage && scope.filters.query.trim() ? firstMessagesOf(lanes, scope.firstMessage) : undefined, scope.home) : lanes;
+): {
+  counts: SidebarCounts;
+  questions: TaskCard[];
+  shown: Record<LaneId, LaneModel>;
+  messages: ReadonlyMap<string, string> | undefined;
+} {
+  const messages = scope?.firstMessage && scope.filters.query.trim() ? firstMessagesOf(lanes, scope.firstMessage) : undefined;
+  const shown = scope ? filterLanes(lanes, scope.filters, messages, scope.home) : lanes;
   const questions = shown.needs_input.cards.filter((card) => card.permission?.kind === "question" || card.permission?.kind === "other").sort(laneCompare("needs_input"));
   const needsInput = shown.needs_input.cards.length;
   const running = shown.running.cards.length;
   const review = shown.review.cards.length;
-  const baseline = scope ? filterLanes(baselineLanes, { ...scope.filters, query: "", workspaceIds: [], providers: [], labels: [], hosts: null }) : baselineLanes;
-  const hidden = scope ? (["needs_input", "running", "review"] as const).flatMap((id) => {
-    const visible = new Set(shown[id].cards.map((card) => searchMessageKey(card)));
-    return baseline[id].cards.filter((card) => !visible.has(searchMessageKey(card)));
-  }) : undefined;
+  let hidden: TaskCard[] | undefined = scope ? [] : undefined;
+  if (scope && (baselineLanes !== lanes || hasBoardFilters(scope.filters))) {
+    const baseline = filterLanes(baselineLanes, { ...scope.filters, query: "", workspaceIds: [], providers: [], labels: [], hosts: null });
+    hidden = (["needs_input", "running", "review"] as const).flatMap((id) => {
+      const visible = new Set(shown[id].cards.map(searchMessageKey));
+      return baseline[id].cards.filter((card) => !visible.has(searchMessageKey(card)));
+    });
+  }
   if (
     previous &&
     previous.needsInput === needsInput &&
@@ -6701,9 +6754,9 @@ export function summarizeCountLanes(
       return !prior || hiddenListChanged(prior, card);
     })
   ) {
-    return { counts: previous, questions };
+    return { counts: previous, questions, shown, messages };
   }
-  return { counts: { needsInput, running, review, ready, ...(hidden ? { hidden } : {}) }, questions };
+  return { counts: { needsInput, running, review, ready, ...(hidden ? { hidden } : {}) }, questions, shown, messages };
 }
 
 function firstMessagesOf(lanes: Record<LaneId, LaneModel>, read: (card: TaskCard) => string | undefined): Map<string, string> {
@@ -6718,57 +6771,48 @@ function firstMessagesOf(lanes: Record<LaneId, LaneModel>, read: (card: TaskCard
 }
 
 /**
- * The lanes after the filter bar and search; pure. Hidden subtasks stay on
- * their parent's card. A running one keeps its own card only while no
- * parent's card on the board lists it, whatever lane that parent is in (one
- * waiting for input still shows its running subtasks). A waiting or failed
- * one needs a person, so it keeps its own card unless its parent's card is in
- * the same lane and already shows it.
+ * With no filters and subtasks visible, this returns the input snapshot.
+ * Never mutate the returned lanes or sort their card arrays in place.
+ *
+ * Hidden subtasks stay on their parent's card. A running subtask keeps its
+ * own card only when no visible parent lists it, even across lanes. A waiting
+ * or failed subtask keeps its card unless a parent in the same lane lists it.
  */
 export function filterLanes(lanes: Record<LaneId, LaneModel>, filters: BoardFilters, firstMessages?: ReadonlyMap<string, string>, home?: string): Record<LaneId, LaneModel> {
+  if (!filters.hideSubtasks && !hasBoardFilters(filters)) return lanes;
   const query = filters.query.trim().toLowerCase();
-  const cardSlotKey = (card: TaskCard) => `${card.subagent ? "sub:" : ""}${taskKey(card)}`;
-  const parentSlotKey = (card: TaskCard, parentId: string) => {
-    const host = hostKeyOf(card);
-    return host === null ? parentId : `${host}\u0000${parentId}`;
-  };
+  const parentSlotKey = (card: TaskCard, parentId: string) => taskKeyOn(parentId, hostKeyOf(card));
   let mapHasScopedSubKeys: boolean | undefined;
   let collidingTaskKeys: Set<string> | undefined;
   const firstMessageFor = (card: TaskCard) => {
     if (!firstMessages) return undefined;
     const exact = firstMessages.get(searchMessageKey(card));
-    if (exact !== undefined) return exact;
-    if (card.subagent) {
-      if (mapHasScopedSubKeys === undefined) {
-        mapHasScopedSubKeys = false;
-        for (const k of firstMessages.keys()) {
-          if (k.includes("\u0000sub\u0000")) {
-            mapHasScopedSubKeys = true;
-            break;
-          }
+    if (exact !== undefined || !card.subagent) return exact;
+    if (mapHasScopedSubKeys === undefined) {
+      mapHasScopedSubKeys = false;
+      for (const k of firstMessages.keys()) {
+        if (k.includes("\u0000sub\u0000")) {
+          mapHasScopedSubKeys = true;
+          break;
         }
       }
-      if (mapHasScopedSubKeys) return undefined;
-      // Compute colliding `taskKey`s globally across `lanes` once (independent of card order!),
-      // so a provider subagent NEVER falls back to a legacy bare key shared with ANY other card.
-      if (collidingTaskKeys === undefined) {
-        const seenTaskKeys = new Set<string>();
-        collidingTaskKeys = new Set<string>();
-        for (const laneId of LANE_ORDER) {
-          for (const entry of lanes[laneId].cards) {
-            const tk = taskKey(entry);
-            if (seenTaskKeys.has(tk)) collidingTaskKeys.add(tk);
-            else seenTaskKeys.add(tk);
-          }
-        }
-      }
-      if (collidingTaskKeys.has(taskKey(card))) return undefined;
     }
-    const byTask = firstMessages.get(taskKey(card));
-    if (byTask !== undefined) return byTask;
-    return hostKeyOf(card) === null ? firstMessages.get(card.id) : undefined;
+    if (mapHasScopedSubKeys) return undefined;
+    // A legacy key can stand for a provider child only if unique across all lanes.
+    if (!collidingTaskKeys) {
+      const seen = new Set<string>();
+      collidingTaskKeys = new Set<string>();
+      for (const laneId of LANE_ORDER) {
+        for (const entry of lanes[laneId].cards) {
+          const key = taskKey(entry);
+          if (seen.has(key)) collidingTaskKeys.add(key);
+          else seen.add(key);
+        }
+      }
+    }
+    const key = taskKey(card);
+    return collidingTaskKeys.has(key) ? undefined : firstMessages.get(key);
   };
-
 
   const filterLabelKeys = (() => {
     const keys = new Set(filters.labels.map(labelKey).filter(Boolean));
@@ -6776,19 +6820,20 @@ export function filterLanes(lanes: Record<LaneId, LaneModel>, filters: BoardFilt
   })();
   const matches = (card: TaskCard) => {
     return inHostScope(card, filters.hosts) &&
-      matchesTaskSearch(card, query, firstMessageFor(card), home) &&
+      (!query || matchesTaskSearch(card, query, firstMessageFor(card), home)) &&
       (filters.workspaceIds.length === 0 || (card.location.workspaceId !== null && filters.workspaceIds.includes(card.location.workspaceId))) &&
       (filters.providers.length === 0 || filters.providers.includes(card.provider)) &&
       (filterLabelKeys === null || card.labels.some((label) => filterLabelKeys.has(labelKey(label.name))));
   };
-  // Key real agent cards by `taskKey(card)` (a provider subagent cannot be a parent, so it never shadows a real parent agent).
+  const out = {} as Record<LaneId, LaneModel>;
+  if (!filters.hideSubtasks) {
+    for (const id of LANE_ORDER) out[id] = { ...lanes[id], cards: lanes[id].cards.filter(matches) };
+    return out;
+  }
+  // A provider subagent cannot be a parent, so it never shadows a real agent.
   const byHostAndId = new Map<string, TaskCard>();
-  if (filters.hideSubtasks) {
-    for (const id of LANE_ORDER) {
-      for (const card of lanes[id].cards) {
-        if (!card.subagent) byHostAndId.set(taskKey(card), card);
-      }
-    }
+  for (const id of LANE_ORDER) {
+    for (const card of lanes[id].cards) if (!card.subagent) byHostAndId.set(taskKey(card), card);
   }
   const hasChild = (parent: TaskCard, id: string) => parent.children.some((child) => child.id === id);
   // A card's parent on the board: on its own host (an id is unique per daemon only).
@@ -6797,7 +6842,7 @@ export function filterLanes(lanes: Record<LaneId, LaneModel>, filters: BoardFilt
   const shown = (card: TaskCard) => {
     if (!matches(card)) return false;
     // A detached card's former parent is history: it is a task of its own.
-    if (!filters.hideSubtasks || card.parent === null || card.parent.detached) return true;
+    if (card.parent === null || card.parent.detached) return true;
     if (card.status !== "running" && card.status !== "needs_input" && card.status !== "failed") return false;
     // A parent left on the board shows it as a row, or its own parent does.
     const parent = parentOnBoard(card, card.parent.id);
@@ -6812,7 +6857,7 @@ export function filterLanes(lanes: Record<LaneId, LaneModel>, filters: BoardFilt
   // Archived cards with a detached link, and how many of them name each card as parent.
   const linked = new Map<string, TaskCard>();
   const undecided = new Map<string, number>();
-  if (filters.hideSubtasks) for (const card of lanes.archived.cards) {
+  for (const card of lanes.archived.cards) {
     if (!card.parent?.detached || card.subagent) continue;
     const key = taskKey(card);
     const parentKey = parentSlotKey(card, card.parent.id);
@@ -6831,7 +6876,7 @@ export function filterLanes(lanes: Record<LaneId, LaneModel>, filters: BoardFilt
     const parentKey = parentSlotKey(card, parentId);
     const parent = parentOnBoard(card, parentId);
     if (matches(card) && !hosts.has(key) && card.children.length === 0 && parent?.lane === "archived" && shown(parent)) {
-      foldedHistory.add(cardSlotKey(card));
+      foldedHistory.add(key);
       hosts.add(parentKey);
       if (!hasChild(parent, card.id)) {
         const rows = historicalRows.get(parentKey) ?? [];
@@ -6844,8 +6889,7 @@ export function filterLanes(lanes: Record<LaneId, LaneModel>, filters: BoardFilt
     const next = linked.get(parentKey);
     if (left === 0 && next) queue.push(next);
   }
-  const keep = (card: TaskCard) => !foldedHistory.has(cardSlotKey(card)) && shown(card);
-  const out = {} as Record<LaneId, LaneModel>;
+  const keep = (card: TaskCard) => (card.subagent || !foldedHistory.has(taskKey(card))) && shown(card);
   for (const id of LANE_ORDER) out[id] = { ...lanes[id], cards: lanes[id].cards.filter(keep).map((card) => {
     if (card.subagent) return card;
     const rows = historicalRows.get(taskKey(card));

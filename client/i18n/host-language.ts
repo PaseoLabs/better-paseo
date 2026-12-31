@@ -48,10 +48,6 @@ export function getActiveLocales(): readonly SupportedLocale[] {
   return [...ACTIVE_LOCALES, ...PILOT_LOCALES];
 }
 
-export function isChineseLocale(locale: string | null | undefined): boolean {
-  return normalizeHostLocale(locale) === "zh";
-}
-
 /**
  * Resolves Better Paseo's language for a host setting and device locales.
  * Step 1: resolve Paseo's own locale across all 9 Paseo locales.

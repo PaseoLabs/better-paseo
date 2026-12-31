@@ -10,8 +10,10 @@ vi.mock("@getpaseo/plugin/client", async (original) => {
   const paseo = {};
   return {
     ...await original<object>(),
+    useTranslation: () => ({ locale: "en" }),
     usePaseo: () => paseo,
     useRpc: () => rpc,
+    useSubscription: () => ({ status: "live" }),
     useSettings: () => ({ status: "loading", saving: false, saveError: null, save: async () => true, reset: async () => true }),
   };
 });
@@ -168,6 +170,12 @@ describe("settings preview host typography", () => {
     const content = () => renderer!.root.findByType(SettingsPreview).props.tokens.typography.content;
     expect(content()).toEqual({ size: 12, lineHeight: 18 });
     expectSettingsSizes(14);
+
+    const trigger = renderer!.root.findByProps({ testID: "language-picker-trigger" });
+    expect(trigger.findByProps({ name: "ChevronDown" }).props.size).toBe(14);
+    act(() => trigger.props.onPress());
+    expect(trigger.findByProps({ name: "ChevronUp" }).props.size).toBe(14);
+    act(() => trigger.props.onPress());
 
     contentFontSize = 15;
     now.mockReturnValue(1000 + RECHECK_MS);
